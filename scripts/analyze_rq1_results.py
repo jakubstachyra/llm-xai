@@ -24,6 +24,9 @@ import warnings
 from typing import Dict, List, Optional, Tuple
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+from src.perturbations import get_perturbation_label_pl, get_category_label_pl
 import tempfile
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "mplcache"))
 
@@ -505,7 +508,10 @@ def plot_heatmap(pt: pd.DataFrame, metric: str, plots_dir: str, label: str):
     fig, ax = plt.subplots(figsize=(1.6 * data.shape[1] + 3, 0.42 * data.shape[0] + 1.5))
     im = ax.imshow(data.to_numpy(), cmap="RdYlGn", vmin=0, vmax=1, aspect="auto")
     ax.set_xticks(range(data.shape[1]), data.columns, rotation=30, ha="right")
-    ax.set_yticks(range(data.shape[0]), [f"{n} ({c})" for c, n in data.index])
+    ax.set_yticks(
+        range(data.shape[0]),
+        [f"{get_perturbation_label_pl(str(n))} ({get_category_label_pl(str(c))})" for c, n in data.index],
+    )
     for i in range(data.shape[0]):
         for j in range(data.shape[1]):
             v = data.iat[i, j]
@@ -534,7 +540,7 @@ def plot_box_by_category(df: pd.DataFrame, metric: str, plots_dir: str, label: s
     ctrl = df[df.perturbation_name == NOISE_FLOOR_NAME].groupby("explainer_name")[metric].mean()
     for e, v in ctrl.items():
         ax.axhline(v, ls="--", lw=1, color=COLORS.get(e, "grey"), alpha=0.8)
-    ax.set_xticks(range(len(cats)), cats)
+    ax.set_xticks(range(len(cats)), [get_category_label_pl(str(c)) for c in cats])
     ax.set_ylabel(f"{METRIC_LABELS[metric]} (średnia na próbkę)")
     ax.set_title(f"{label}: stabilność wg kategorii perturbacji (linie przerywane = noise floor LIME/SHAP)")
     ax.legend(ncol=len(expl), loc="lower center", bbox_to_anchor=(0.5, -0.22))
@@ -584,9 +590,13 @@ def plot_flip_rates(fr: pd.DataFrame, plots_dir: str, label: str):
     fr = fr.sort_values("flip_rate")
     fig, ax = plt.subplots(figsize=(7, 0.32 * len(fr) + 1.2))
     cmap = {c: plt.cm.tab10(i) for i, c in enumerate(ordered(fr.perturbation_category.unique(), CATEGORY_ORDER))}
-    ax.barh(fr["perturbation_name"], fr["flip_rate"] * 100, color=[cmap[c] for c in fr.perturbation_category])
+    ax.barh(
+        [get_perturbation_label_pl(str(n)) for n in fr["perturbation_name"]],
+        fr["flip_rate"] * 100,
+        color=[cmap[c] for c in fr.perturbation_category],
+    )
     for c, col in cmap.items():
-        ax.barh([], [], color=col, label=c)
+        ax.barh([], [], color=col, label=get_category_label_pl(str(c)))
     ax.set_xlabel("Odsetek zmienionych decyzji [%]")
     ax.set_title(f"{label}: flip rate (pary wykluczone z analizy stabilności)")
     ax.legend()
@@ -647,7 +657,7 @@ def plot_model_comparison(cmp: pd.DataFrame, la: str, lb: str, metric: str, plot
         for i, p in enumerate(g["mannwhitney_p"]):
             if p < 0.05:
                 ax.text(i, max(g[la].iloc[i], g[lb].iloc[i]) + 0.02, "*", ha="center")
-        ax.set_xticks(x, cats, rotation=20)
+        ax.set_xticks(x, [get_category_label_pl(str(c)) for c in cats], rotation=20)
         ax.set_title(e)
         ax.set_ylim(0, 1.05)
         ax.grid(axis="y", alpha=0.3)

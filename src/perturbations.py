@@ -114,6 +114,60 @@ class TextPerturber:
                     return " ".join(words)
         return " ".join(words)
 
+    _QWERTY_NEIGHBORS: Dict[str, str] = {
+        "q": "w", "w": "e", "e": "r", "r": "t", "t": "y",
+        "y": "u", "u": "i", "i": "o", "o": "p", "p": "o",
+        "a": "s", "s": "d", "d": "f", "f": "g", "g": "h",
+        "h": "j", "j": "k", "k": "l", "l": "k",
+        "z": "x", "x": "c", "c": "v", "v": "b", "b": "n",
+        "n": "m", "m": "n",
+    }
+
+    @classmethod
+    def typo_qwerty(cls, text: str) -> str:
+        """
+        Simulates a realistic keyboard typo by replacing an internal letter in a neutral
+        word (length >= 5) with an adjacent key on a QWERTY keyboard, preserving case.
+        """
+        words = text.strip().split()
+        sentiment_keywords = {"great", "terrible", "awful", "wonderful", "bad", "good", "boring", "worst", "best"}
+
+        def _replace_in_word(word: str, internal_only: bool = True) -> Optional[str]:
+            clean_word = re.sub(r'[^\w]', '', word)
+            if not clean_word:
+                return None
+            w_list = list(clean_word)
+            if internal_only and len(w_list) >= 3:
+                mid = len(w_list) // 2
+                candidate_positions = [mid] + [p for p in range(1, len(w_list) - 1) if p != mid]
+            else:
+                candidate_positions = list(range(len(w_list)))
+            for pos in candidate_positions:
+                ch = w_list[pos]
+                neighbor = cls._QWERTY_NEIGHBORS.get(ch.lower())
+                if neighbor is not None:
+                    w_list[pos] = neighbor.upper() if ch.isupper() else neighbor
+                    mutated = "".join(w_list)
+                    return word.replace(clean_word, mutated, 1)
+            return None
+
+        for idx, word in enumerate(words):
+            clean_word = re.sub(r'[^\w]', '', word)
+            if len(clean_word) >= 5 and clean_word.lower() not in sentiment_keywords:
+                replaced = _replace_in_word(word, internal_only=True)
+                if replaced is not None and replaced != word:
+                    words[idx] = replaced
+                    return " ".join(words)
+
+        # Fallback: longest word containing a QWERTY ASCII letter
+        for idx in sorted(range(len(words)), key=lambda i: len(re.sub(r'[^\w]', '', words[i])), reverse=True):
+            replaced = _replace_in_word(words[idx], internal_only=False)
+            if replaced is not None and replaced != words[idx]:
+                words[idx] = replaced
+                return " ".join(words)
+
+        return " ".join(words)
+
     # =========================================================================
     # 2. Discourse / Prefix Framing Perturbations
     # =========================================================================
@@ -239,10 +293,10 @@ class TextPerturber:
         """
         Returns a complete dictionary of 16 meaning-preserving perturbations
         grouped into 4 scientific categories:
-        - surface: case_toggle, uppercase, remove_punct, add_period, double_space, typo_swap
-        - prefix: overall, opinion, in_summary, instruction, frankly
-        - suffix: indeed, movie, experience
-        - lexical: domain_synonym, contractions
+        - surface (7): case_toggle, uppercase, remove_punct, add_period, double_space, typo_swap, typo_qwerty
+        - prefix (4): prefix_overall, prefix_opinion, prefix_in_summary, prefix_frankly
+        - suffix (3): suffix_indeed, suffix_movie, suffix_experience
+        - lexical (2): synonym_domain, contractions
         """
         return {
             "surface": {
@@ -251,24 +305,24 @@ class TextPerturber:
                 "remove_punct": cls.remove_punctuation(text),
                 "add_period": cls.add_punctuation(text, "."),
                 "double_space": cls.double_space(text),
-                "typo_swap": cls.typo_swap(text)
+                "typo_swap": cls.typo_swap(text),
+                "typo_qwerty": cls.typo_qwerty(text),
             },
             "prefix": {
                 "prefix_overall": cls.add_prefix(text, "Overall, "),
                 "prefix_opinion": cls.add_prefix_opinion(text),
                 "prefix_in_summary": cls.add_prefix_in_summary(text),
-                "prefix_instruction": cls.add_prefix_instruction(text),
-                "prefix_frankly": cls.add_prefix_frankly(text)
+                "prefix_frankly": cls.add_prefix_frankly(text),
             },
             "suffix": {
                 "suffix_indeed": cls.add_neutral_suffix(text, " indeed."),
                 "suffix_movie": cls.add_suffix_movie(text),
-                "suffix_experience": cls.add_suffix_experience(text)
+                "suffix_experience": cls.add_suffix_experience(text),
             },
             "lexical": {
                 "synonym_domain": cls.swap_domain_synonyms(text),
-                "contractions": cls.expand_contractions(text)
-            }
+                "contractions": cls.expand_contractions(text),
+            },
         }
 
     @classmethod
@@ -278,4 +332,51 @@ class TextPerturber:
         for category, perts in cls.get_categorized_perturbations(text).items():
             all_perts.update(perts)
         return all_perts
+
+
+# Polish display labels matching the thesis methodology tables (used in plots and tables)
+PERTURBATION_LABELS_PL: Dict[str, str] = {
+    # Surface (powierzchniowe)
+    "case_toggle": "Zmiana wielkości liter",
+    "lowercase": "Zmiana wielkości liter",
+    "uppercase": "Wersaliki",
+    "remove_punct": "Usunięcie interpunkcji",
+    "add_period": "Kropka końcowa",
+    "double_space": "Podwójna spacja",
+    "typo_swap": "Zamiana liter",
+    "typo_qwerty": "Literówka (klawiatura)",
+    # Prefix (prefiksowe)
+    "prefix_overall": "Prefiks „Overall”",
+    "prefix_opinion": "Prefiks „In my opinion”",
+    "prefix_in_summary": "Prefiks „In summary”",
+    "prefix_frankly": "Prefiks „Frankly”",
+    "prefix_instruction": "Prefiks „Consider this review”",
+    # Suffix (sufiksowe)
+    "suffix_indeed": "Sufiks „indeed”",
+    "suffix_movie": "Sufiks „for a movie”",
+    "suffix_experience": "Sufiks „to watch”",
+    # Lexical (leksykalne)
+    "synonym_domain": "Synonim dziedzinowy",
+    "contractions": "Rozwijanie skrótów",
+    # Control (kontrolne)
+    "reseed_same_text": "Kontrola (inne ziarno)",
+}
+
+CATEGORY_LABELS_PL: Dict[str, str] = {
+    "surface": "Powierzchniowe",
+    "prefix": "Prefiksowe",
+    "suffix": "Sufiksowe",
+    "lexical": "Leksykalne",
+    "control": "Kontrolne",
+}
+
+
+def get_perturbation_label_pl(name: str) -> str:
+    """Returns the Polish display label for a perturbation key."""
+    return PERTURBATION_LABELS_PL.get(name, name)
+
+
+def get_category_label_pl(category: str) -> str:
+    """Returns the Polish display label for a perturbation category key."""
+    return CATEGORY_LABELS_PL.get(category, category)
 

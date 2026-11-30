@@ -1,8 +1,17 @@
 import os
+import sys
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from typing import Optional, List, Dict
+
+try:
+    from src.perturbations import get_perturbation_label_pl
+except ImportError:
+    _src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if _src_dir not in sys.path:
+        sys.path.insert(0, _src_dir)
+    from perturbations import get_perturbation_label_pl
 
 # Set clean publication-ready style
 plt.rcParams.update({
@@ -87,7 +96,7 @@ def plot_rq1_metric_distribution(
     ax.set_ylabel(metric_label, fontsize=12, fontweight="normal")
     ax.set_title(f"Ocena stabilności atrybucji XAI: {metric_label}", fontsize=13, fontweight="bold", pad=12)
     ax.set_xticks(x)
-    ax.set_xticklabels(perturbations, rotation=35, ha="right", fontsize=9)
+    ax.set_xticklabels([get_perturbation_label_pl(str(p)) for p in perturbations], rotation=35, ha="right", fontsize=9)
     ax.set_ylim(-0.05, 1.05)
     ax.grid(True, axis="y")
     ax.legend(frameon=True, facecolor="white", edgecolor="#cccccc", fontsize=10)
@@ -230,7 +239,7 @@ def plot_rq1_token_attribution_comparison(
     vals_pert = [map_pert[t] for t in shared]
 
     ax.barh(y + height/2, vals_orig, height, label="Oryginalny prompt", color="#2b5c8f", alpha=0.85)
-    ax.barh(y - height/2, vals_pert, height, label=f"Zaburzony ({pert_name})", color="#e7298a", alpha=0.85)
+    ax.barh(y - height/2, vals_pert, height, label=f"Zaburzony ({get_perturbation_label_pl(pert_name)})", color="#e7298a", alpha=0.85)
 
     ax.set_yticks(y)
     ax.set_yticklabels(shared, fontsize=10)

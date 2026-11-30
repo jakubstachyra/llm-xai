@@ -475,6 +475,77 @@ class TestRQ1StabilityPipeline(unittest.TestCase):
             rq2_uncal = RQ2FaithfulnessExperiment(model=uncal_model, explainers=[], output_dir=tmpdir)
             assert rq2_uncal._is_cache_compatible(stub_ig, attr_lines[0]) is False
 
+    def test_perturbation_taxonomy_and_polish_labels(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from src.perturbations import (
+            TextPerturber,
+            PERTURBATION_LABELS_PL,
+            CATEGORY_LABELS_PL,
+            get_perturbation_label_pl,
+            get_category_label_pl,
+        )
+        from src.experiments.visualizations import plot_rq1_metric_distribution
+
+        sample = "the movie was charming and deeply moving."
+        cat_perts = TextPerturber.get_categorized_perturbations(sample)
+
+        assert set(cat_perts.keys()) == {"surface", "prefix", "suffix", "lexical"}
+        assert set(cat_perts["surface"].keys()) == {
+            "case_toggle",
+            "uppercase",
+            "remove_punct",
+            "add_period",
+            "double_space",
+            "typo_swap",
+            "typo_qwerty",
+        }
+        assert set(cat_perts["prefix"].keys()) == {
+            "prefix_overall",
+            "prefix_opinion",
+            "prefix_in_summary",
+            "prefix_frankly",
+        }
+        assert set(cat_perts["suffix"].keys()) == {
+            "suffix_indeed",
+            "suffix_movie",
+            "suffix_experience",
+        }
+        assert set(cat_perts["lexical"].keys()) == {
+            "synonym_domain",
+            "contractions",
+        }
+        assert "prefix_instruction" not in TextPerturber.get_standard_perturbations(sample)
+
+        # typo_qwerty: deterministic, non-noop, 1-char QWERTY edit, preserves case
+        qw = TextPerturber.typo_qwerty(sample)
+        assert qw != sample
+        assert qw == TextPerturber.typo_qwerty(sample)
+        assert sum(a != b for a, b in zip(sample, qw)) == 1
+        # Preserves uppercase letter on fallback short word
+        short_upper = "BAD"
+        qw_short = TextPerturber.typo_qwerty(short_upper)
+        assert qw_short != short_upper and qw_short.isupper()
+
+        # Every active perturbation & category has a Polish label
+        for cat, perts in cat_perts.items():
+            assert cat in CATEGORY_LABELS_PL
+            assert get_category_label_pl(cat) != cat
+            for pname in perts:
+                assert pname in PERTURBATION_LABELS_PL
+                assert get_perturbation_label_pl(pname) != pname
+
+        # Plot uses Polish x-axis tick labels
+        df_plot = pd.DataFrame([
+            {"explainer_name": "SHAP", "perturbation_name": "typo_qwerty", "spearman": 0.85},
+            {"explainer_name": "SHAP", "perturbation_name": "prefix_overall", "spearman": 0.90},
+        ])
+        fig, ax = plot_rq1_metric_distribution(df_plot, metric="spearman")
+        tick_labels = [t.get_text() for t in ax.get_xticklabels()]
+        assert tick_labels == ["Literówka (klawiatura)", "Prefiks „Overall”"]
+        plt.close(fig)
+
 
 if __name__ == "__main__":
     unittest.main()

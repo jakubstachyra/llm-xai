@@ -8,7 +8,7 @@ from typing import List, Dict, Any, Optional
 from tqdm import tqdm
 
 from models import SentimentCausalLM
-from perturbations import TextPerturber
+from perturbations import TextPerturber, get_perturbation_label_pl
 from hardware_tracker import HardwareSessionTracker
 
 class PerturbationValidator:
@@ -272,7 +272,7 @@ class PerturbationValidator:
         # Plot 1: Flip Rate per Perturbation
         fig, ax = plt.subplots(figsize=(13, 5.2), dpi=300)
         x = np.arange(len(self.df_summary))
-        names = [n.replace("prefix_", "").replace("suffix_", "") for n in self.df_summary["perturbation_name"]]
+        names = [get_perturbation_label_pl(str(n)) for n in self.df_summary["perturbation_name"]]
         rates = self.df_summary["flip_rate_pct"]
 
         bars = ax.bar(x, rates, color="#d95f02", alpha=0.85, edgecolor="black", linewidth=0.6, width=0.6)
