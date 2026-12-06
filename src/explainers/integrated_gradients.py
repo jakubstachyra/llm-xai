@@ -47,12 +47,16 @@ class IntegratedGradientsExplainer(BaseExplainer):
         param_count = getattr(self.model_wrapper, "param_count", None)
         if param_count is None:
             param_count = sum(p.numel() for p in self.model_wrapper.model.parameters()) if hasattr(self.model_wrapper, "model") else 7e9
+        is_ultra_heavy = param_count > 20e9
         is_large_model = param_count > 4e9
         is_heavy_model = param_count > 6e9
         self._ig_max_tokens_per_batch: Optional[int] = None
         if self.model_wrapper.device == "cuda" and torch.cuda.is_available():
             total_mem = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            if is_large_model:
+            if is_ultra_heavy:
+                self.ig_batch_size = 4 if total_mem >= 70 else 2
+                self._ig_max_tokens_per_batch = 256 if total_mem >= 70 else 128
+            elif is_large_model:
                 if total_mem >= 30:
                     self.ig_batch_size = 32
                 elif total_mem >= 16:

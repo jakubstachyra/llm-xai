@@ -31,6 +31,9 @@ class SentimentCausalLM:
         prompt_suffix: str = DEFAULT_PROMPT_SUFFIX,
         neg_label: str = " negative",
         pos_label: str = " positive",
+        quantization: Optional[str] = None,
+        device_map: Optional[str] = None,
+        offload_aux_to_cpu: bool = False,
     ):
         if device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -41,8 +44,18 @@ class SentimentCausalLM:
             model_name = "microsoft/phi-2"
         self.model_name = model_name
         self.dtype = torch_dtype if self.device == "cuda" else torch.float32
+        self.quantization = quantization.lower().strip() if isinstance(quantization, str) and quantization.strip().lower() not in ("", "none") else None
+        self.offload_aux_to_cpu = bool(offload_aux_to_cpu)
 
-        print(f"Loading model '{model_name}' on {self.device}...")
+        mode_tags = []
+        if self.quantization:
+            mode_tags.append(f"quantization={self.quantization}")
+        else:
+            mode_tags.append(str(self.dtype).replace("torch.", ""))
+        if self.offload_aux_to_cpu:
+            mode_tags.append("aux->CPU RAM")
+        mode_str = f" [{', '.join(mode_tags)}]"
+        print(f"Loading model '{model_name}' on {self.device}{mode_str}...")
         self.tokenizer = transformers.AutoTokenizer.from_pretrained(
             model_name, 
             trust_remote_code=True
@@ -59,18 +72,56 @@ class SentimentCausalLM:
         if not hasattr(config, "pad_token_id") or config.pad_token_id is None:
             config.pad_token_id = self.tokenizer.pad_token_id
 
-        self.model = transformers.AutoModelForCausalLM.from_pretrained(
-            model_name,
-            config=config,
-            torch_dtype=torch_dtype if self.device == "cuda" else torch.float32,
-            trust_remote_code=True
-        ).to(self.device)
+        load_kwargs = {
+            "config": config,
+            "trust_remote_code": True,
+        }
+        use_device_map = device_map
+        if self.quantization in ("8bit", "4bit"):
+            if self.device != "cuda":
+                raise RuntimeError(f"Quantization '{self.quantization}' requires a CUDA GPU.")
+            if self.quantization == "8bit":
+                load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+                    load_in_8bit=True,
+                    llm_int8_enable_fp32_cpu_offload=True,
+                )
+            else:
+                load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=torch_dtype,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                )
+            use_device_map = use_device_map or "auto"
+        else:
+            load_kwargs["torch_dtype"] = torch_dtype if self.device == "cuda" else torch.float32
+
+        if self.offload_aux_to_cpu and self.device == "cuda" and torch.cuda.is_available() and use_device_map in (None, "auto"):
+            use_device_map = self._build_aux_offload_device_map(
+                config=config,
+                torch_dtype=torch_dtype,
+                quantization=self.quantization,
+            )
+
+        if use_device_map is not None:
+            load_kwargs["device_map"] = use_device_map
+            load_kwargs["low_cpu_mem_usage"] = True
+
+        self.model = self._load_hf_model(model_name, load_kwargs)
+        if use_device_map is None and self.quantization is None:
+            self.model = self.model.to(self.device)
         self.model.eval()
         # Freeze model weights so autograd does not retain intermediate activations for dL/dW
         # during torch.autograd.grad(..., inputs_embeds) in IG and Gradient x Input (~1.5-2 GB VRAM saved on 7B-8B).
         self.model.requires_grad_(False)
         self.model.config.pad_token_id = self.tokenizer.pad_token_id
         self.pad_token_id = self.tokenizer.pad_token_id
+
+        # Track actual embedding device (relevant when device_map='auto' is used)
+        try:
+            self._input_device = self.model.get_input_embeddings().weight.device
+        except Exception:
+            self._input_device = torch.device(self.device)
 
         if self.device == "cuda" and torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -89,8 +140,11 @@ class SentimentCausalLM:
         self.max_tokens_per_batch: Optional[int] = None
         if self.device == "cuda" and torch.cuda.is_available():
             total_mem = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            is_ultra_heavy = self.param_count > 20e9
             is_heavy_model = self.param_count > 6e9
-            if total_mem >= 30:
+            if is_ultra_heavy:
+                self.max_tokens_per_batch = 1024 if total_mem >= 70 else 512
+            elif total_mem >= 30:
                 self.max_tokens_per_batch = 8192
             elif total_mem >= 16:
                 self.max_tokens_per_batch = 768 if is_heavy_model else 4096
@@ -99,6 +153,8 @@ class SentimentCausalLM:
 
             if sub_batch_size is not None:
                 self.default_sub_batch_size = max(1, int(sub_batch_size))
+            elif is_ultra_heavy:
+                self.default_sub_batch_size = 16 if total_mem >= 70 else 8
             elif total_mem >= 30:
                 self.default_sub_batch_size = 128
             elif total_mem >= 16:
@@ -127,6 +183,176 @@ class SentimentCausalLM:
         self.backward_pass_count = 0
         self.forward_token_count = 0
         self._baseline_forward_latency_s = None
+
+    @staticmethod
+    def _resolve_auto_model_classes():
+        """Returns ordered candidate AutoModel classes for CausalLM and multimodal LMs."""
+        candidates = [transformers.AutoModelForCausalLM]
+        for cls_name in ("AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModelForVision2Seq"):
+            auto_cls = getattr(transformers, cls_name, None)
+            if auto_cls is not None:
+                candidates.append(auto_cls)
+        return candidates
+
+    @classmethod
+    def _is_auxiliary_offload_module(cls, full_name: str, module: torch.nn.Module) -> bool:
+        """
+        Identifies auxiliary modules that should stay in CPU RAM (llama.cpp-style offload):
+        - Engram / PLE / N-gram massive lookup tables (by name or >1B-param Embedding)
+        - Vision tower / multimodal encoders (unused for text-only sentiment)
+        - Multi-Token Prediction (MTP) heads (unused for single-step logit classification)
+        """
+        if not full_name:
+            return False
+        segments = [seg.lower() for seg in full_name.split(".")]
+        last = segments[-1]
+        if any(k in last for k in ("engram", "ngram", "visual", "vision")):
+            return True
+        if last in ("ple", "mtp") or last.startswith(("ple_", "mtp_")):
+            return True
+        if isinstance(module, torch.nn.Embedding):
+            is_vocab_embed = last in ("embed_tokens", "wte", "word_embeddings")
+            if not is_vocab_embed and module.weight.numel() > 1_000_000_000:
+                return True
+        return False
+
+    @classmethod
+    def _build_aux_offload_device_map(
+        cls,
+        config,
+        torch_dtype: torch.dtype,
+        quantization: Optional[str] = None,
+    ) -> Union[Dict[str, Union[int, str]], str]:
+        """
+        Builds a device_map using accelerate's zero-RAM meta skeleton that pins auxiliary
+        modules (Engram/PLE tables, vision tower, MTP) to CPU RAM and places the core LM
+        on GPU 0 within a safe VRAM budget (spilling any overflow layers to CPU RAM).
+        """
+        try:
+            from accelerate import init_empty_weights
+        except ImportError:
+            print("[Offload] 'accelerate' not installed; falling back to device_map='auto'.")
+            return "auto"
+
+        empty_model = None
+        for auto_cls in cls._resolve_auto_model_classes():
+            try:
+                with init_empty_weights():
+                    empty_model = auto_cls.from_config(config, trust_remote_code=True)
+                break
+            except ValueError:
+                continue
+        if empty_model is None:
+            print("[Offload] Could not instantiate meta skeleton; falling back to device_map='auto'.")
+            return "auto"
+
+        # 1. Detect top-most auxiliary modules to pin to CPU RAM
+        aux_names: List[str] = []
+        for name, mod in empty_model.named_modules():
+            if not name:
+                continue
+            if any(name.startswith(parent + ".") for parent in aux_names):
+                continue
+            if cls._is_auxiliary_offload_module(name, mod):
+                aux_names.append(name)
+
+        # Estimate bytes per parameter (embeddings/norms stay in bf16 even under 8bit/4bit)
+        base_bpp = 2.0 if torch_dtype in (torch.bfloat16, torch.float16) else 4.0
+        lin_bpp = 1.0 if quantization == "8bit" else (0.55 if quantization == "4bit" else base_bpp)
+
+        def _estimate_bytes(mod: torch.nn.Module) -> int:
+            total = 0.0
+            for sub in mod.modules():
+                bpp = lin_bpp if isinstance(sub, torch.nn.Linear) else base_bpp
+                for p in sub.parameters(recurse=False):
+                    total += p.numel() * bpp
+                for b in sub.buffers(recurse=False):
+                    total += b.numel() * base_bpp
+            return int(total)
+
+        total_vram_bytes = torch.cuda.get_device_properties(0).total_memory
+        # Leave ~10% VRAM headroom (at least 6 GB on 80 GB GPUs) for activations & IG gradients
+        gpu_budget_bytes = int(total_vram_bytes * 0.90)
+        used_gpu_bytes = 0
+        cpu_bytes = 0
+        device_map: Dict[str, Union[int, str]] = {}
+
+        def _has_aux_descendant(prefix: str) -> bool:
+            dot_prefix = prefix + "." if prefix else ""
+            return any(a == prefix or a.startswith(dot_prefix) for a in aux_names)
+
+        def _assign(mod: torch.nn.Module, prefix: str):
+            nonlocal used_gpu_bytes, cpu_bytes
+            if prefix in aux_names:
+                device_map[prefix] = "cpu"
+                cpu_bytes += _estimate_bytes(mod)
+                return
+
+            children = list(mod.named_children())
+            if not children:
+                if not prefix:
+                    return
+                sz = _estimate_bytes(mod)
+                if used_gpu_bytes + sz <= gpu_budget_bytes:
+                    device_map[prefix] = 0
+                    used_gpu_bytes += sz
+                else:
+                    device_map[prefix] = "cpu"
+                    cpu_bytes += sz
+                return
+
+            # If this container does NOT hold any auxiliary module and fits as a whole on GPU, keep it intact
+            if prefix and not _has_aux_descendant(prefix):
+                sz = _estimate_bytes(mod)
+                if used_gpu_bytes + sz <= gpu_budget_bytes:
+                    device_map[prefix] = 0
+                    used_gpu_bytes += sz
+                    return
+
+            # Otherwise recurse into children (handles layers list & containers with Engram/Visual/MTP)
+            for child_name, child_mod in children:
+                full = f"{prefix}.{child_name}" if prefix else child_name
+                _assign(child_mod, full)
+
+        _assign(empty_model, "")
+        del empty_model
+
+        gpu_gb = used_gpu_bytes / (1024**3)
+        cpu_gb = cpu_bytes / (1024**3)
+        vram_gb = total_vram_bytes / (1024**3)
+        aux_preview = ", ".join(aux_names[:6]) + (" ..." if len(aux_names) > 6 else "")
+        print(
+            f"[Offload] Custom device_map ready -> GPU 0: ~{gpu_gb:.1f} GB / {vram_gb:.1f} GB VRAM | "
+            f"CPU RAM: ~{cpu_gb:.1f} GB"
+        )
+        if aux_names:
+            print(f"[Offload] Pinned auxiliary modules to CPU RAM ({len(aux_names)}): {aux_preview}")
+        return device_map
+
+    @classmethod
+    def _load_hf_model(cls, model_name: str, load_kwargs: Dict):
+        """
+        Loads a CausalLM checkpoint, with fallback to AutoModelForMultimodalLM /
+        AutoModelForImageTextToText for natively multimodal architectures (e.g. Qwen4).
+        """
+        first_err = None
+        for idx, auto_cls in enumerate(cls._resolve_auto_model_classes()):
+            try:
+                if idx > 0:
+                    print(f"AutoModelForCausalLM unsupported for '{model_name}'; loading via {auto_cls.__name__}...")
+                return auto_cls.from_pretrained(model_name, **load_kwargs)
+            except ValueError as err:
+                if first_err is None:
+                    first_err = err
+                continue
+        raise first_err
+
+    def _resolve_lm_backbone(self):
+        """Returns the underlying text transformer backbone (handles both CausalLM and multimodal wrappers)."""
+        lm = getattr(self.model, "language_model", None) or getattr(getattr(self.model, "model", None), "language_model", None)
+        if lm is not None:
+            return getattr(lm, "model", lm)
+        return getattr(self.model, "model", None) or getattr(self.model, "transformer", None)
 
     def _compute_calibration_bias(self, calibration_texts: Optional[List[str]] = None) -> None:
         """
@@ -266,7 +492,7 @@ class SentimentCausalLM:
         Projects the 2-class head in float32 to eliminate bfloat16 logit quantization (0.0625-0.125 ULP steps)
         and applies Contextual Calibration bias removal when enabled.
         """
-        base = getattr(self.model, "model", None) or getattr(self.model, "transformer", None)
+        base = self._resolve_lm_backbone()
         out_emb = self.model.get_output_embeddings()
         if base is not None and out_emb is not None and hasattr(out_emb, "weight"):
             base_out = base(
@@ -277,9 +503,9 @@ class SentimentCausalLM:
                 return_dict=True,
             )
             last_hidden = base_out.last_hidden_state[:, -1, :].to(torch.float32)  # (B, H)
-            target_w = out_emb.weight[self.target_token_ids].to(torch.float32)    # (2, H)
+            target_w = out_emb.weight[self.target_token_ids].to(device=last_hidden.device, dtype=torch.float32)    # (2, H)
             raw_b = getattr(out_emb, "bias", None)
-            target_b = raw_b[self.target_token_ids].to(torch.float32) if raw_b is not None else None
+            target_b = raw_b[self.target_token_ids].to(device=last_hidden.device, dtype=torch.float32) if raw_b is not None else None
             logits = torch.nn.functional.linear(last_hidden, target_w, target_b)
         else:
             outputs = self.model(

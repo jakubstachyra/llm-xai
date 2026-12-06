@@ -144,6 +144,18 @@ def main():
         action="store_true",
         help="Wyłącza kalibrację kontekstową logitów (Zhao et al., 2021); domyślnie kalibracja WŁĄCZONA."
     )
+    parser.add_argument(
+        "--quantization",
+        type=str,
+        default="none",
+        choices=["none", "8bit", "4bit"],
+        help="Opcjonalna kwantyzacja wag przez bitsandbytes ('none', '8bit', '4bit'; domyślnie: 'none')."
+    )
+    parser.add_argument(
+        "--offload-aux-to-cpu",
+        action="store_true",
+        help="Trzyma pomocnicze moduły modelu (tablicę Engram/PLE, vision tower, MTP) w pamięci CPU RAM, pozostawiając rdzeń LM na GPU (zalecane dla Qwen4-35B-A3B w BF16)."
+    )
 
     args = parser.parse_args()
 
@@ -160,6 +172,10 @@ def main():
     print("=" * 70)
     print("LLM XAI EVALUATION FRAMEWORK - RESEARCH QUESTION 1 (STABILITY)")
     print(f"Model: {args.model}")
+    if args.quantization != "none":
+        print(f"Kwantyzacja (bitsandbytes): {args.quantization}")
+    if args.offload_aux_to_cpu:
+        print("Offload pomocniczych modułów (Engram/Vision/MTP) do CPU RAM: TAK")
     print(f"Kalibracja kontekstowa logitów (Zhao et al., 2021): {'TAK' if calibrate_logits else 'NIE'}")
     print(f"Próbki SST-2: {args.samples} (seed={args.seed})")
     print(f"Filtr par ze spójną predykcją (Decision-Preserved): {'TAK' if filter_preserved else 'NIE'}")
@@ -180,6 +196,8 @@ def main():
         model_name=model_name,
         sub_batch_size=args.sub_batch_size,
         calibrate_logits=calibrate_logits,
+        quantization=None if args.quantization == "none" else args.quantization,
+        offload_aux_to_cpu=args.offload_aux_to_cpu,
     )
 
     # 2. Initialize explainers
