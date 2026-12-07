@@ -75,6 +75,7 @@ class SentimentCausalLM:
         load_kwargs = {
             "config": config,
             "trust_remote_code": True,
+            "low_cpu_mem_usage": True,
         }
         use_device_map = device_map
         if self.quantization in ("8bit", "4bit"):
@@ -96,8 +97,9 @@ class SentimentCausalLM:
         else:
             load_kwargs["torch_dtype"] = torch_dtype if self.device == "cuda" else torch.float32
 
+        self._aux_cpu_modules: List[str] = []
         if self.offload_aux_to_cpu and self.device == "cuda" and torch.cuda.is_available() and use_device_map in (None, "auto"):
-            use_device_map = self._build_aux_offload_device_map(
+            use_device_map, self._aux_cpu_modules = self._build_aux_offload_device_map(
                 config=config,
                 torch_dtype=torch_dtype,
                 quantization=self.quantization,
@@ -108,6 +110,8 @@ class SentimentCausalLM:
             load_kwargs["low_cpu_mem_usage"] = True
 
         self.model = self._load_hf_model(model_name, load_kwargs)
+        if self._aux_cpu_modules:
+            self._pin_offloaded_aux_to_cpu_execution(self._aux_cpu_modules)
         if use_device_map is None and self.quantization is None:
             self.model = self.model.to(self.device)
         self.model.eval()
@@ -143,7 +147,14 @@ class SentimentCausalLM:
             is_ultra_heavy = self.param_count > 20e9
             is_heavy_model = self.param_count > 6e9
             if is_ultra_heavy:
-                self.max_tokens_per_batch = 1024 if total_mem >= 70 else 512
+                if total_mem >= 130:
+                    self.max_tokens_per_batch = 8192
+                elif total_mem >= 90:
+                    self.max_tokens_per_batch = 2048
+                elif total_mem >= 70:
+                    self.max_tokens_per_batch = 1024
+                else:
+                    self.max_tokens_per_batch = 512
             elif total_mem >= 30:
                 self.max_tokens_per_batch = 8192
             elif total_mem >= 16:
@@ -154,7 +165,14 @@ class SentimentCausalLM:
             if sub_batch_size is not None:
                 self.default_sub_batch_size = max(1, int(sub_batch_size))
             elif is_ultra_heavy:
-                self.default_sub_batch_size = 16 if total_mem >= 70 else 8
+                if total_mem >= 130:
+                    self.default_sub_batch_size = 64
+                elif total_mem >= 90:
+                    self.default_sub_batch_size = 32
+                elif total_mem >= 70:
+                    self.default_sub_batch_size = 16
+                else:
+                    self.default_sub_batch_size = 8
             elif total_mem >= 30:
                 self.default_sub_batch_size = 128
             elif total_mem >= 16:
@@ -206,14 +224,16 @@ class SentimentCausalLM:
             return False
         segments = [seg.lower() for seg in full_name.split(".")]
         last = segments[-1]
-        if any(k in last for k in ("engram", "ngram", "visual", "vision")):
-            return True
-        if last in ("ple", "mtp") or last.startswith(("ple_", "mtp_")):
-            return True
+        # Engram/PLE: offload ONLY the giant lookup table (nn.Embedding), never the whole PLE block —
+        # it also contains small CUDA-only ops (e.g. causal_conv1d short conv) that must stay on GPU.
         if isinstance(module, torch.nn.Embedding):
             is_vocab_embed = last in ("embed_tokens", "wte", "word_embeddings")
             if not is_vocab_embed and module.weight.numel() > 1_000_000_000:
                 return True
+            return False
+        # Vision tower and MTP head are never executed in text-only single-step classification.
+        if last in ("visual", "vision_tower", "vision_model", "mtp") or last.startswith("mtp_"):
+            return True
         return False
 
     @classmethod
@@ -232,7 +252,7 @@ class SentimentCausalLM:
             from accelerate import init_empty_weights
         except ImportError:
             print("[Offload] 'accelerate' not installed; falling back to device_map='auto'.")
-            return "auto"
+            return "auto", []
 
         empty_model = None
         for auto_cls in cls._resolve_auto_model_classes():
@@ -244,7 +264,7 @@ class SentimentCausalLM:
                 continue
         if empty_model is None:
             print("[Offload] Could not instantiate meta skeleton; falling back to device_map='auto'.")
-            return "auto"
+            return "auto", []
 
         # 1. Detect top-most auxiliary modules to pin to CPU RAM
         aux_names: List[str] = []
@@ -327,7 +347,59 @@ class SentimentCausalLM:
         )
         if aux_names:
             print(f"[Offload] Pinned auxiliary modules to CPU RAM ({len(aux_names)}): {aux_preview}")
-        return device_map
+        return device_map, aux_names
+
+    def _pin_offloaded_aux_to_cpu_execution(self, aux_names: List[str]) -> None:
+        """
+        Converts accelerate's default CPU-offload hooks (which try to copy the entire
+        38+ GB Engram/PLE table onto GPU 0 before forward!) into true in-place CPU RAM
+        execution: weights stay materialized on CPU, inputs move to CPU, lookup runs
+        in CPU RAM, and outputs return to GPU 0 via io_same_device=True.
+        """
+        from accelerate.utils.modeling import set_module_tensor_to_device
+
+        cpu_dev = torch.device("cpu")
+        pinned_count = 0
+        for name, mod in self.model.named_modules():
+            if not name:
+                continue
+            if not any(name == a or name.startswith(a + ".") for a in aux_names):
+                continue
+            hook = getattr(mod, "_hf_hook", None)
+            if hook is None:
+                continue
+            if getattr(hook, "offload", False) and getattr(hook, "weights_map", None) is not None:
+                for pname, p in list(mod.named_parameters(recurse=False)):
+                    if pname in hook.weights_map:
+                        set_module_tensor_to_device(mod, pname, cpu_dev, value=hook.weights_map[pname])
+                for bname, b in list(mod.named_buffers(recurse=False)):
+                    if bname in hook.weights_map:
+                        set_module_tensor_to_device(mod, bname, cpu_dev, value=hook.weights_map[bname])
+                hook.offload = False
+                hook.weights_map = None
+            hook.execution_device = cpu_dev
+            hook.io_same_device = True
+            pinned_count += 1
+        print(f"[Offload] Converted {pinned_count} auxiliary module hooks to in-place CPU RAM execution (0 GB copied to GPU).")
+
+        # Parent containers of the offloaded table (e.g. ple_embedding) were split into children in
+        # device_map, so their own small direct buffers (e.g. head_vocab_sizes, non-persistent) were never
+        # dispatched and stayed on CPU -> move every stray CPU buffer/param outside aux subtrees to GPU 0.
+        gpu_dev = torch.device("cuda", 0)
+        moved = 0
+        for name, mod in self.model.named_modules():
+            if any(name == a or name.startswith(a + ".") for a in aux_names):
+                continue
+            for bname, b in list(mod._buffers.items()):
+                if b is not None and b.device.type == "cpu":
+                    mod._buffers[bname] = b.to(gpu_dev)
+                    moved += 1
+            for pname, p in list(mod._parameters.items()):
+                if p is not None and p.device.type == "cpu" and p.numel() < 200_000_000:
+                    mod._parameters[pname] = torch.nn.Parameter(p.data.to(gpu_dev), requires_grad=p.requires_grad)
+                    moved += 1
+        if moved:
+            print(f"[Offload] Moved {moved} stray CPU buffers/params (outside offloaded tables) to GPU 0.")
 
     @classmethod
     def _load_hf_model(cls, model_name: str, load_kwargs: Dict):
@@ -485,6 +557,7 @@ class SentimentCausalLM:
         input_ids: Optional[torch.Tensor] = None,
         inputs_embeds: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        ple_input_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Computes float32 logits of shape (batch_size, 2) for [negative, positive] at the final token position
@@ -495,13 +568,30 @@ class SentimentCausalLM:
         base = self._resolve_lm_backbone()
         out_emb = self.model.get_output_embeddings()
         if base is not None and out_emb is not None and hasattr(out_emb, "weight"):
-            base_out = base(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                use_cache=False,
-                return_dict=True,
-            )
+            # Qwen4's PLE/Engram layer calls base.reverse_embedding(inputs_embeds) when input_ids is None,
+            # which broadcasts (B, L, vocab_size, H) -> ~40 GiB OOM and fails on interpolated IG embeddings.
+            # Supply ple_input_ids directly via a scoped override on reverse_embedding.
+            orig_reverse_emb = getattr(base, "reverse_embedding", None) if (inputs_embeds is not None and input_ids is None) else None
+            if orig_reverse_emb is not None:
+                def _fast_reverse_embedding(embeds):
+                    if ple_input_ids is not None:
+                        ids = ple_input_ids.to(device=embeds.device, dtype=torch.long)
+                        if ids.shape[0] == 1 and embeds.shape[0] > 1:
+                            ids = ids.expand(embeds.shape[0], -1)
+                        return ids
+                    return torch.full(embeds.shape[:2], self.pad_token_id, dtype=torch.long, device=embeds.device)
+                base.reverse_embedding = _fast_reverse_embedding
+            try:
+                base_out = base(
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                    return_dict=True,
+                )
+            finally:
+                if orig_reverse_emb is not None:
+                    base.reverse_embedding = orig_reverse_emb
             last_hidden = base_out.last_hidden_state[:, -1, :].to(torch.float32)  # (B, H)
             target_w = out_emb.weight[self.target_token_ids].to(device=last_hidden.device, dtype=torch.float32)    # (2, H)
             raw_b = getattr(out_emb, "bias", None)

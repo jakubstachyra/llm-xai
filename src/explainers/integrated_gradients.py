@@ -54,8 +54,18 @@ class IntegratedGradientsExplainer(BaseExplainer):
         if self.model_wrapper.device == "cuda" and torch.cuda.is_available():
             total_mem = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             if is_ultra_heavy:
-                self.ig_batch_size = 4 if total_mem >= 70 else 2
-                self._ig_max_tokens_per_batch = 256 if total_mem >= 70 else 128
+                if total_mem >= 130:
+                    self.ig_batch_size = 16
+                    self._ig_max_tokens_per_batch = 1024
+                elif total_mem >= 90:
+                    self.ig_batch_size = 8
+                    self._ig_max_tokens_per_batch = 512
+                elif total_mem >= 70:
+                    self.ig_batch_size = 4
+                    self._ig_max_tokens_per_batch = 256
+                else:
+                    self.ig_batch_size = 2
+                    self._ig_max_tokens_per_batch = 128
             elif is_large_model:
                 if total_mem >= 30:
                     self.ig_batch_size = 32
@@ -176,7 +186,9 @@ class IntegratedGradientsExplainer(BaseExplainer):
         # Compute true endpoint objectives F(x') and F(x) in a single batched forward pass without full logits
         with torch.inference_mode():
             endpoints = torch.cat([baseline_embeds, input_embeds], dim=0)  # (2, seq_len, hidden_dim)
-            endpoint_logits = self.model_wrapper.forward_target_logits(inputs_embeds=endpoints)
+            endpoint_logits = self.model_wrapper.forward_target_logits(
+                inputs_embeds=endpoints, ple_input_ids=input_ids
+            )
             endpoint_scores = self._compute_target_objective(endpoint_logits, target_class)
             baseline_score = float(endpoint_scores[0].item())
             input_score = float(endpoint_scores[1].item())
@@ -221,7 +233,9 @@ class IntegratedGradientsExplainer(BaseExplainer):
             interp_f32 = base_f32 + chunk_alphas.view(B, 1, 1) * delta_f32
             interpolated = interp_f32.to(input_embeds.dtype).detach().clone().requires_grad_(True)
 
-            target_logits = self.model_wrapper.forward_target_logits(inputs_embeds=interpolated)
+            target_logits = self.model_wrapper.forward_target_logits(
+                inputs_embeds=interpolated, ple_input_ids=input_ids
+            )
             target_scores = self._compute_target_objective(target_logits, target_class)
 
             grad = torch.autograd.grad(target_scores.sum(), interpolated)[0]

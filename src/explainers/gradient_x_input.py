@@ -34,7 +34,9 @@ class GradientXInputExplainer(BaseExplainer):
         input_embeds = embedding_layer(input_ids).detach().clone().requires_grad_(True)
 
         # Forward pass (only last-position 2-class target logits)
-        target_logits = self.model_wrapper.forward_target_logits(inputs_embeds=input_embeds)  # (1, 2)
+        target_logits = self.model_wrapper.forward_target_logits(
+            inputs_embeds=input_embeds, ple_input_ids=input_ids
+        )  # (1, 2)
         if self.target_mode == "logit_diff" and target_logits.shape[-1] >= 2:
             other_class = 1 - int(target_class)
             target_score = target_logits[0, target_class].to(torch.float32) - target_logits[0, other_class].to(torch.float32)

@@ -25,6 +25,29 @@ class WordUnit:
         )
 
 
+def _reconstruct_offsets(full_prompt: str, input_ids: List[int], tokenizer) -> List[Tuple[int, int]]:
+    """
+    Reconstructs character (start, end) offsets for tokenizers that do not provide
+    Rust `offset_mapping` (e.g., slow/custom tokenizers such as Qwen4).
+    Uses incremental prefix decoding to preserve exact BPE spacing and multi-byte UTF-8 spans.
+    """
+    offsets: List[Tuple[int, int]] = []
+    prompt_len = len(full_prompt)
+    prev_end = 0
+    for i in range(len(input_ids)):
+        decoded_prefix = tokenizer.decode(
+            input_ids[: i + 1],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        curr_end = min(len(decoded_prefix), prompt_len)
+        if curr_end < prev_end:
+            curr_end = prev_end
+        offsets.append((prev_end, curr_end))
+        prev_end = curr_end
+    return offsets
+
+
 def extract_word_units(
     text: str,
     tokenizer,
@@ -37,7 +60,7 @@ def extract_word_units(
     
     Args:
         text: The raw review text (e.g. "A masterfully-crafted film.")
-        tokenizer: HuggingFace tokenizer with fast offset_mapping support.
+        tokenizer: HuggingFace tokenizer (fast offset_mapping or fallback via incremental decode).
         prompt_prefix: Prompt template prefix before the text.
         prompt_suffix: Prompt template suffix after the text.
         
@@ -45,10 +68,20 @@ def extract_word_units(
         List of WordUnit instances with character offsets and token index mappings.
     """
     full_prompt = f"{prompt_prefix}{text}{prompt_suffix}"
-    encoded = tokenizer(full_prompt, return_offsets_mapping=True, add_special_tokens=False)
-    
-    tokens = [tokenizer.decode([tid]) for tid in encoded.input_ids]
-    offsets = encoded.offset_mapping
+    offsets = None
+    try:
+        encoded = tokenizer(full_prompt, return_offsets_mapping=True, add_special_tokens=False)
+        input_ids = list(encoded["input_ids"])
+        if "offset_mapping" in encoded and encoded["offset_mapping"] is not None:
+            offsets = list(encoded["offset_mapping"])
+    except (NotImplementedError, TypeError, KeyError, ValueError):
+        encoded = tokenizer(full_prompt, add_special_tokens=False)
+        input_ids = list(encoded["input_ids"])
+
+    if offsets is None or len(offsets) != len(input_ids):
+        offsets = _reconstruct_offsets(full_prompt, input_ids, tokenizer)
+
+    tokens = [tokenizer.decode([tid], clean_up_tokenization_spaces=False) for tid in input_ids]
     
     text_start_char = len(prompt_prefix)
     text_end_char = len(prompt_prefix) + len(text)
